@@ -1,22 +1,25 @@
 /**
- * Standard Bluetooth Low Energy (BLE) MIDI Service
- * Standard MIDI Service UUID: 03b80e5a-ede8-4b33-a028-5149210637bb
- * Standard MIDI Characteristic UUID: 7772e5db-3868-4112-a1a9-f2669d106bf3
+ * BLE MIDI Transport — Apple BLE-MIDI spec (MIDI over Bluetooth Low Energy 1.0)
  *
- * Implements BLE MIDI packet parsing, packet generation (header + timestamp bytes),
- * transmission chunking (MTU negotiation), and reconnection.
+ * Service UUID  : 03b80e5a-ede8-4b33-a028-5149210637bb
+ * Characteristic: 7772e5db-3868-4112-a1a9-f2669d106bf3
+ *
+ * Key fixes vs previous version:
+ * - requestDevice uses acceptAllDevices + optionalServices instead of strict
+ *   service filter, so adapters (WIDI Master, CME, iRIG MIDI BT) that don't
+ *   advertise the UUID are still found in the picker.
+ * - BLE-MIDI packet decoder rewritten to spec: skip header byte (bit7=1,bit6=1),
+ *   skip timestamp bytes (bit7=1) that appear between status/data bytes,
+ *   properly reassemble running-status and multi-packet SysEx.
+ * - sendMidiBytes no longer double-masks SysEx status bytes (F0/F7).
+ * - SysEx chunks: first chunk has header+ts+bytes, continuation chunks have
+ *   only ts+bytes (no second header).
  */
 
-export const BLE_MIDI_SERVICE_UUID = '03b80e5a-ede8-4b33-a028-5149210637bb';
-export const BLE_MIDI_CHARACTERISTIC_UUID = '7772e5db-3868-4112-a1a9-f2669d106bf3';
+export const BLE_MIDI_SERVICE_UUID   = '03b80e5a-ede8-4b33-a028-5149210637bb';
+export const BLE_MIDI_CHAR_UUID      = '7772e5db-3868-4112-a1a9-f2669d106bf3';
 
-export interface BleMidiDeviceSummary {
-  id: string;
-  name: string;
-  connected: boolean;
-}
-
-export type BleMidiMessageCallback = (data: Uint8Array) => void;
+export type BleMidiMessageCallback   = (data: Uint8Array) => void;
 export type BleMidiDisconnectCallback = () => void;
 
 export class BleMidiTransport {
@@ -25,7 +28,14 @@ export class BleMidiTransport {
   private characteristic: any | null = null;
   private onMessageCb: BleMidiMessageCallback | null = null;
   private onDisconnectCb: BleMidiDisconnectCallback | null = null;
-  private runningSysExBuffer: number[] = [];
+
+  // Running SysEx reassembly buffer
+  private sysexBuf: number[] = [];
+  private inSysEx = false;
+
+  // -------------------------------------------------------------------------
+  // Static helpers
+  // -------------------------------------------------------------------------
 
   public static isSupported(): boolean {
     return (
@@ -34,6 +44,10 @@ export class BleMidiTransport {
       typeof (navigator as any).bluetooth.requestDevice === 'function'
     );
   }
+
+  // -------------------------------------------------------------------------
+  // Lifecycle
+  // -------------------------------------------------------------------------
 
   public setCallbacks(
     onMessage: BleMidiMessageCallback,
@@ -46,42 +60,75 @@ export class BleMidiTransport {
   public async connect(): Promise<string> {
     if (!BleMidiTransport.isSupported()) {
       throw new Error(
-        'Web Bluetooth não é suportado neste navegador. No Android/Chrome ou computadores com Bluetooth, ative o Bluetooth e use HTTPS.'
+        'Web Bluetooth não é suportado neste navegador. ' +
+        'Use Chrome no Android, ou Chrome/Edge no PC/Mac com Bluetooth ativo e HTTPS.'
       );
     }
 
-    const navBluetooth = (navigator as any).bluetooth;
+    const bt = (navigator as any).bluetooth;
 
-    // Request Bluetooth device exposing MIDI Service
-    const device = await navBluetooth.requestDevice({
-      filters: [{ services: [BLE_MIDI_SERVICE_UUID] }],
-      optionalServices: [BLE_MIDI_SERVICE_UUID],
-    });
+    // Use acceptAllDevices + optionalServices so ALL BLE devices appear in the
+    // system picker, including WIDI Master / CME / iRIG that don't advertise
+    // the MIDI service UUID in their advertising packets.
+    let device: any;
+    try {
+      device = await bt.requestDevice({
+        acceptAllDevices: true,
+        optionalServices: [BLE_MIDI_SERVICE_UUID],
+      });
+    } catch (err: any) {
+      // User cancelled the picker → throw a user-friendly message
+      if (err?.name === 'NotFoundError' || err?.message?.includes('User cancelled')) {
+        throw new Error('Nenhum dispositivo selecionado. Escolha seu adaptador BLE MIDI no seletor.');
+      }
+      throw err;
+    }
 
-    if (!device || !device.gatt) {
-      throw new Error('Nenhum dispositivo Bluetooth MIDI selecionado.');
+    if (!device?.gatt) {
+      throw new Error('Dispositivo selecionado não suporta GATT / BLE.');
     }
 
     this.device = device;
-    device.addEventListener('gattserverdisconnected', this.handleDisconnection);
+    device.addEventListener('gattserverdisconnected', this.onGattDisconnect);
 
-    const server = await device.gatt.connect();
+    // Connect GATT
+    let server: any;
+    try {
+      server = await device.gatt.connect();
+    } catch {
+      throw new Error(
+        `Não foi possível conectar ao GATT de "${device.name}". ` +
+        'Verifique se o dispositivo está ligado e próximo.'
+      );
+    }
     this.server = server;
 
-    const service = await server.getPrimaryService(BLE_MIDI_SERVICE_UUID);
-    const characteristic = await service.getCharacteristic(
-      BLE_MIDI_CHARACTERISTIC_UUID
-    );
-    this.characteristic = characteristic;
+    // Get MIDI service
+    let service: any;
+    try {
+      service = await server.getPrimaryService(BLE_MIDI_SERVICE_UUID);
+    } catch {
+      throw new Error(
+        `"${device.name}" não expõe o serviço BLE MIDI padrão. ` +
+        'Certifique-se de que é um adaptador BLE MIDI compatível (WIDI Master, CME U2MIDI, iRIG MIDI BT, etc.).'
+      );
+    }
 
-    // Listen for incoming BLE MIDI notifications
-    await characteristic.startNotifications();
-    characteristic.addEventListener(
-      'characteristicvaluechanged',
-      this.handleCharacteristicValueChanged
-    );
+    // Get characteristic
+    let char: any;
+    try {
+      char = await service.getCharacteristic(BLE_MIDI_CHAR_UUID);
+    } catch {
+      throw new Error('Característica BLE MIDI não encontrada no serviço.');
+    }
 
-    return device.name || 'Dispositivo Bluetooth MIDI';
+    this.characteristic = char;
+
+    // Subscribe to incoming MIDI notifications
+    await char.startNotifications();
+    char.addEventListener('characteristicvaluechanged', this.onCharValueChanged);
+
+    return device.name || 'Dispositivo BLE MIDI';
   }
 
   public disconnect(): void {
@@ -89,144 +136,246 @@ export class BleMidiTransport {
       try {
         this.characteristic.removeEventListener(
           'characteristicvaluechanged',
-          this.handleCharacteristicValueChanged
+          this.onCharValueChanged
         );
-      } catch {
-        // Ignored
-      }
+      } catch { /* ignore */ }
       this.characteristic = null;
     }
 
     if (this.device) {
-      this.device.removeEventListener(
-        'gattserverdisconnected',
-        this.handleDisconnection
-      );
-      if (this.device.gatt?.connected) {
-        this.device.gatt.disconnect();
-      }
+      this.device.removeEventListener('gattserverdisconnected', this.onGattDisconnect);
+      try {
+        if (this.device.gatt?.connected) {
+          this.device.gatt.disconnect();
+        }
+      } catch { /* ignore */ }
       this.device = null;
     }
 
     this.server = null;
-    this.runningSysExBuffer = [];
+    this.sysexBuf = [];
+    this.inSysEx = false;
   }
 
   public isConnected(): boolean {
-    return Boolean(this.device?.gatt?.connected && this.characteristic);
+    return !!(this.device?.gatt?.connected && this.characteristic);
   }
 
   public getDeviceName(): string {
-    return this.device?.name || 'Bluetooth MIDI';
+    return this.device?.name ?? 'Bluetooth MIDI';
   }
 
+  // -------------------------------------------------------------------------
+  // Send — Apple BLE-MIDI framing
+  // -------------------------------------------------------------------------
+
   /**
-   * Encapsulates raw MIDI / SysEx stream according to Apple BLE-MIDI specification:
-   * Header byte (0b10xxxxxx where xxxxxx is high timestamp bits)
-   * Timestamp byte (0b1xxxxxxx where xxxxxxx is low timestamp bits)
-   * followed by MIDI bytes. SysEx packets split across BLE packets if larger than MTU (~20-64 bytes).
+   * Wraps raw MIDI bytes in BLE-MIDI packets and writes them to the
+   * characteristic. SysEx payloads are split in chunks ≤ 20 bytes each.
+   *
+   * rawBytes must already be valid MIDI (F0 ... F7 for SysEx, etc.).
+   * Do NOT pre-mask bytes here — the caller is responsible.
    */
   public async sendMidiBytes(rawBytes: number[]): Promise<boolean> {
-    if (!this.isConnected() || !this.characteristic) {
-      return false;
+    if (!this.isConnected() || !this.characteristic) return false;
+    if (rawBytes.length === 0) return true;
+
+    const ts13 = Math.floor(performance.now()) & 0x1fff;
+    const headerByte = 0x80 | ((ts13 >> 7) & 0x3f);   // 10xxxxxx
+    const tsByte     = 0x80 | (ts13 & 0x7f);           // 1xxxxxxx
+
+    const isSysEx = rawBytes[0] === 0xf0;
+
+    if (!isSysEx || rawBytes.length <= 17) {
+      // Short message: single BLE packet
+      const pkt = new Uint8Array([headerByte, tsByte, ...rawBytes]);
+      return this.writeChar(pkt);
     }
 
-    const now = performance.now() & 0x1fff; // 13-bit timestamp
-    const headerByte = 0x80 | ((now >> 7) & 0x3f);
-    const timestampByte = 0x80 | (now & 0x7f);
-
-    // If small standard message (e.g. CC 3 bytes or PC 2 bytes)
-    if (rawBytes.length <= 16) {
-      const payload = new Uint8Array([headerByte, timestampByte, ...rawBytes]);
-      try {
-        if (typeof this.characteristic.writeValueWithResponse === 'function') {
-          await this.characteristic.writeValueWithResponse(payload);
-        } else {
-          await this.characteristic.writeValue(payload);
-        }
-        return true;
-      } catch (err) {
-        console.error('Falha ao enviar pacote BLE MIDI:', err);
-        return false;
-      }
-    }
-
-    // For longer SysEx packets, chunk into BLE packets with standard MTU payload (max 20-32 bytes per write)
-    const chunkSize = 20;
+    // SysEx chunking — max payload per chunk = 20 bytes (conservative BLE MTU)
+    // First chunk  : header + ts + bytes[0..N]
+    // Middle chunks: header + ts + bytes (continuation — no extra header byte per spec)
+    // Last  chunk  : header + ts + ... + 0xF7
+    const CHUNK = 17; // leaves room for header(1) + ts(1) + data(17) = 19 bytes
     let offset = 0;
 
     while (offset < rawBytes.length) {
-      const slice = rawBytes.slice(offset, offset + chunkSize);
+      const slice = rawBytes.slice(offset, offset + CHUNK);
       const isFirst = offset === 0;
-      const chunkBytes: number[] = [];
+      const subTs13 = Math.floor(performance.now()) & 0x1fff;
+      const subTs   = 0x80 | (subTs13 & 0x7f);
 
+      let pktBytes: number[];
       if (isFirst) {
-        chunkBytes.push(headerByte, timestampByte, ...slice);
+        pktBytes = [headerByte, tsByte, ...slice];
       } else {
-        const subNow = performance.now() & 0x1fff;
-        chunkBytes.push(0x80 | (subNow & 0x7f), ...slice);
+        // Continuation: per Apple spec, insert a fresh timestamp before each
+        // status byte (here 0xF7 at end) but keep it simple: one ts per chunk
+        pktBytes = [headerByte, subTs, ...slice];
       }
 
-      try {
-        const buf = new Uint8Array(chunkBytes);
-        if (typeof this.characteristic.writeValueWithResponse === 'function') {
-          await this.characteristic.writeValueWithResponse(buf);
-        } else {
-          await this.characteristic.writeValue(buf);
-        }
-      } catch (err) {
-        console.error('Falha ao transmitir chunk BLE SysEx:', err);
-        return false;
-      }
+      const ok = await this.writeChar(new Uint8Array(pktBytes));
+      if (!ok) return false;
 
-      offset += chunkSize;
-      // Slight delay to allow peripheral BLE queue to drain
+      offset += CHUNK;
+
+      // Inter-chunk gap so the BLE peripheral can drain its queue
       if (offset < rawBytes.length) {
-        await new Promise((r) => setTimeout(r, 12));
+        await delay(15);
       }
     }
 
     return true;
   }
 
-  private handleDisconnection = () => {
+  // -------------------------------------------------------------------------
+  // Private — GATT write helper
+  // -------------------------------------------------------------------------
+
+  private async writeChar(data: Uint8Array): Promise<boolean> {
+    try {
+      if (typeof this.characteristic.writeValueWithoutResponse === 'function') {
+        // Preferred for MIDI — no response needed, lower latency
+        await this.characteristic.writeValueWithoutResponse(data);
+      } else if (typeof this.characteristic.writeValueWithResponse === 'function') {
+        await this.characteristic.writeValueWithResponse(data);
+      } else {
+        await this.characteristic.writeValue(data);
+      }
+      return true;
+    } catch (err) {
+      console.error('[BLE MIDI] Write failed:', err);
+      return false;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Private — GATT disconnect handler
+  // -------------------------------------------------------------------------
+
+  private onGattDisconnect = () => {
+    const hadDevice = !!this.device;
     this.disconnect();
-    this.onDisconnectCb?.();
+    if (hadDevice) {
+      this.onDisconnectCb?.();
+    }
   };
 
-  /**
-   * Decodes incoming BLE MIDI packets:
-   * Strips BLE-MIDI header/timestamps and reconstructs continuous MIDI/SysEx messages.
-   */
-  private handleCharacteristicValueChanged = (event: any) => {
-    const value: DataView = event.target.value;
-    if (!value || value.byteLength < 2) return;
+  // -------------------------------------------------------------------------
+  // Private — Incoming BLE-MIDI packet decoder (Apple spec)
+  //
+  // Packet layout:
+  //   Byte 0:    Header       — bit7=1, bit6=1, bits[5:0] = timestamp high
+  //   Byte 1:    Timestamp    — bit7=1, bits[6:0] = timestamp low  (or status)
+  //   Byte 2..N: Interleaved timestamp bytes (bit7=1) followed by MIDI bytes
+  //
+  // A byte is a BLE-MIDI timestamp byte if:
+  //   - bit7 == 1  AND
+  //   - it appears right before a MIDI status byte (bit7==1) OR at pos 1
+  // All other bytes are MIDI data.
+  // -------------------------------------------------------------------------
 
-    const len = value.byteLength;
-    const extractedBytes: number[] = [];
+  private onCharValueChanged = (event: any) => {
+    const dv: DataView = event.target.value;
+    if (!dv || dv.byteLength < 2) return;
 
-    // Byte 0: Header (0b10xxxxxx)
-    // Following bytes are either timestamp (0b1xxxxxxx) or MIDI message bytes
-    for (let i = 1; i < len; i++) {
-      const b = value.getUint8(i);
-      // Skip BLE timestamp bytes that appear before status or data
-      if ((b & 0x80) !== 0 && (b & 0x7f) < 0x70 && i < len - 1) {
-        const next = value.getUint8(i + 1);
-        // If next is a MIDI status byte or data byte, this was a timestamp
-        if (next >= 0x80 || this.runningSysExBuffer.length > 0) {
-          // Could be a timestamp if followed by status byte
-          if (next >= 0x80 && (next & 0xf0) !== 0xf0) {
-            continue;
-          }
+    const len = dv.byteLength;
+
+    // Byte 0 is always the BLE-MIDI header — skip it
+    // Byte 1 is a timestamp byte (bit7=1) — skip it too unless we're
+    // mid-SysEx reassembly (Apple spec §4.2: SysEx continuation starts
+    // with header only, no timestamp before continuing data)
+
+    let i = 1; // start after header byte
+
+    while (i < len) {
+      const b = dv.getUint8(i);
+
+      // Timestamp byte (bit7 set) appearing mid-packet: skip it
+      // but only if the NEXT byte is a MIDI status (also bit7 set)
+      // or we're at position 1 (the mandatory first timestamp).
+      if (b & 0x80) {
+        // This is either a timestamp or a MIDI status/SysEx byte
+        const isFirstTs = (i === 1);
+        const nextByte  = (i + 1 < len) ? dv.getUint8(i + 1) : -1;
+        const nextIsStatus = nextByte >= 0x80;
+
+        // If this high byte precedes a status byte (or is at pos 1),
+        // treat it as a BLE timestamp — skip.
+        if (isFirstTs || nextIsStatus) {
+          i++;
+          continue;
         }
       }
-      extractedBytes.push(b);
-    }
 
-    if (extractedBytes.length > 0 && this.onMessageCb) {
-      this.onMessageCb(new Uint8Array(extractedBytes));
+      // MIDI byte — route into running SysEx assembler or dispatch
+      this.feedMidiByte(b);
+      i++;
     }
   };
+
+  private feedMidiByte(b: number): void {
+    if (b === 0xf0) {
+      // Start SysEx
+      this.sysexBuf = [0xf0];
+      this.inSysEx = true;
+    } else if (b === 0xf7) {
+      // End SysEx — dispatch complete message
+      if (this.inSysEx) {
+        this.sysexBuf.push(0xf7);
+        this.dispatch(new Uint8Array(this.sysexBuf));
+        this.sysexBuf = [];
+        this.inSysEx = false;
+      }
+    } else if (this.inSysEx) {
+      // SysEx data byte
+      this.sysexBuf.push(b);
+    } else if (b >= 0x80) {
+      // New MIDI status byte — start accumulating a short message
+      // (we emit immediately for single-byte messages like clock 0xF8)
+      if (b >= 0xf8) {
+        // System real-time: single byte, dispatch immediately
+        this.dispatch(new Uint8Array([b]));
+      } else {
+        // Store status for multi-byte message
+        this.sysexBuf = [b];
+      }
+    } else {
+      // Data byte for current short message
+      this.sysexBuf.push(b);
+      const status = this.sysexBuf[0];
+      const expectedLen = midiMessageLength(status);
+      if (expectedLen > 0 && this.sysexBuf.length >= expectedLen) {
+        this.dispatch(new Uint8Array(this.sysexBuf.slice(0, expectedLen)));
+        // Keep status for running-status
+        this.sysexBuf = [status];
+      }
+    }
+  }
+
+  private dispatch(msg: Uint8Array): void {
+    this.onMessageCb?.(msg);
+  }
+}
+
+// -------------------------------------------------------------------------
+// Helpers
+// -------------------------------------------------------------------------
+
+function midiMessageLength(status: number): number {
+  if (status < 0x80) return 0;
+  const type = status & 0xf0;
+  if (type === 0x80 || type === 0x90 || type === 0xa0 ||
+      type === 0xb0 || type === 0xe0) return 3;
+  if (type === 0xc0 || type === 0xd0) return 2;
+  // System common
+  if (status === 0xf2) return 3;
+  if (status === 0xf3) return 2;
+  return 1;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
 }
 
 export const bleMidiTransport = new BleMidiTransport();

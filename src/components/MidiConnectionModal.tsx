@@ -252,8 +252,14 @@ export const MidiConnectionModal: React.FC<MidiConnectionModalProps> = ({
               type="button"
               disabled={connectionStatus === 'connecting'}
               onClick={async () => {
-                await connectBluetooth();
-                onClose();
+                try {
+                  await connectBluetooth();
+                  // Only close the modal when connection actually succeeded
+                  onClose();
+                } catch {
+                  // Error is already stored in connectionError — stay open so
+                  // the user can read it and try again.
+                }
               }}
               className="flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-slate-950 bg-blue-500 rounded-lg hover:bg-blue-400 disabled:opacity-40 transition-colors"
             >

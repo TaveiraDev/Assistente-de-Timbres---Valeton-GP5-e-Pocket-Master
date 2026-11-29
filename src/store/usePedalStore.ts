@@ -867,13 +867,21 @@ export const usePedalStore = create<PedalStoreState>((set, get) => ({
 
       await get().identifyPedalViaMidi();
     } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Falha ao emparelhar com dispositivo Bluetooth.';
+      // If the user simply cancelled the system picker, go back to
+      // 'disconnected' instead of showing an error state.
+      const isCancelled =
+        msg.includes('Nenhum dispositivo selecionado') ||
+        msg.includes('User cancelled') ||
+        msg.includes('NotFoundError');
       set({
-        connectionStatus: 'error',
-        connectionError:
-          err instanceof Error
-            ? err.message
-            : 'Falha ao emparelhar com dispositivo Bluetooth.',
+        connectionStatus: isCancelled ? 'disconnected' : 'error',
+        connectionError: isCancelled ? null : msg,
       });
+      throw err; // re-throw so modal stays open
     }
   },
 

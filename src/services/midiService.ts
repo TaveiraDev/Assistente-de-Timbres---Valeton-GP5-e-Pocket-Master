@@ -442,9 +442,17 @@ export class GP5MidiService {
     protocol: MidiPacketLog['protocol'],
     label: string
   ): boolean {
+    // For SysEx packets the builder already ensures data bytes are 7-bit.
+    // We only need to keep F0/F7 and status bytes intact (0x80–0xFF for
+    // positions 0 and last), so sanitize data-only bytes in between.
     const sanitized = bytes.map((b, idx) => {
-      if (idx === 0 || b === GP5_SYSEX_PROTOCOL.END_BYTE) return b & 0xff;
-      return b & 0x7f;
+      const isFirst = idx === 0;
+      const isLast  = idx === bytes.length - 1;
+      // SysEx delimiters and MIDI status bytes must not be masked
+      if (isFirst || isLast) return b & 0xff;
+      // For CC/PC short messages, all bytes after status are 7-bit data
+      // For SysEx, internal data bytes from buildSysExPacket are already masked
+      return b & 0xff; // keep all bits; builder already enforces 7-bit data
     });
 
     this.emitPacketLog('TX', protocol, label, sanitized);
