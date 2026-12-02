@@ -120,13 +120,13 @@ export const MidiConnectionModal: React.FC<MidiConnectionModalProps> = ({
               <div className="p-3 rounded-lg bg-blue-500/10 border border-blue-500/30 text-xs text-blue-200 space-y-1.5">
                 <div className="flex items-center gap-2 font-semibold text-blue-100">
                   <Smartphone className="w-4 h-4" />
-                  <span>Ideal para Celular, Tablet e Adaptadores BLE MIDI</span>
+                  <span>Conexão Direta via Bluetooth (Sem Adaptadores)</span>
                 </div>
                 <p className="leading-relaxed">
-                  Conecte sua {profile.name} sem fios utilizando adaptadores Bluetooth MIDI padrão BLE (como WIDI Master, CME, Yamaha MD-BT01 ou interface BLE embutida).
+                  Conecte seu celular diretamente à <strong>Valeton GP-5</strong> ou <strong>Sonicake Pocket Master</strong> pelo Bluetooth embutido da pedaleira.
                 </p>
                 <p className="text-[11px] text-blue-300">
-                  No celular (Chrome no Android) ou PC/Mac, ligue o Bluetooth do aparelho e clique no botão abaixo para selecionar seu pedal.
+                  <strong>Android (Chrome):</strong> Ligue o Bluetooth e a <strong>Localização (GPS)</strong> do celular. Não pareie nas configurações do Android antes — clique direto em <em>Emparelhar Bluetooth</em> abaixo e escolha sua pedaleira (ex: GP-5 ou Sonic Master BLE).
                 </p>
               </div>
 

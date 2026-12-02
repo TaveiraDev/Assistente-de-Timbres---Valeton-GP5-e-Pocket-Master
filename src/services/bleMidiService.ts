@@ -19,6 +19,17 @@
 export const BLE_MIDI_SERVICE_UUID   = '03b80e5a-ede8-4b33-a028-5149210637bb';
 export const BLE_MIDI_CHAR_UUID      = '7772e5db-3868-4112-a1a9-f2669d106bf3';
 
+// Candidate service UUIDs used by Valeton GP-5, Sonicake Pocket Master,
+// standard BLE-MIDI adapters, and UART-over-BLE bridges.
+const CANDIDATE_SERVICE_UUIDS = [
+  BLE_MIDI_SERVICE_UUID,
+  '03b80e5a-ede8-4b33-a751-6ce34ec4c700', // Pocket Master / SonicMaster variant
+  '03b80e5a-de8a-487c-8fc7-539ff8316518', // Valeton GP-5 variant
+  '6e400001-b5a3-f393-e0a9-e50e24dcca9e', // Nordic UART Service (NUS)
+  '0000ffe0-0000-1000-8000-00805f9b34fb', // Transparent UART (FFE0)
+  '0000fff0-0000-1000-8000-00805f9b34fb', // Vendor BLE (FFF0)
+];
+
 export type BleMidiMessageCallback   = (data: Uint8Array) => void;
 export type BleMidiDisconnectCallback = () => void;
 
@@ -26,6 +37,7 @@ export class BleMidiTransport {
   private device: any | null = null;
   private server: any | null = null;
   private characteristic: any | null = null;
+  private notifyCharacteristic: any | null = null;
   private onMessageCb: BleMidiMessageCallback | null = null;
   private onDisconnectCb: BleMidiDisconnectCallback | null = null;
 
@@ -74,12 +86,12 @@ export class BleMidiTransport {
     try {
       device = await bt.requestDevice({
         acceptAllDevices: true,
-        optionalServices: [BLE_MIDI_SERVICE_UUID],
+        optionalServices: CANDIDATE_SERVICE_UUIDS,
       });
     } catch (err: any) {
       // User cancelled the picker → throw a user-friendly message
       if (err?.name === 'NotFoundError' || err?.message?.includes('User cancelled')) {
-        throw new Error('Nenhum dispositivo selecionado. Escolha seu adaptador BLE MIDI no seletor.');
+        throw new Error('Nenhum dispositivo selecionado. Escolha sua pedaleira ou adaptador BLE MIDI no seletor.');
       }
       throw err;
     }
@@ -97,41 +109,92 @@ export class BleMidiTransport {
       server = await device.gatt.connect();
     } catch {
       throw new Error(
-        `Não foi possível conectar ao GATT de "${device.name}". ` +
-        'Verifique se o dispositivo está ligado e próximo.'
+        `Não foi possível conectar ao GATT de "${device.name || 'Pedaleira'}". ` +
+        'Verifique se o Bluetooth da pedaleira está ligado e se ela não está conectada a outro app.'
       );
     }
     this.server = server;
 
-    // Get MIDI service
-    let service: any;
-    try {
-      service = await server.getPrimaryService(BLE_MIDI_SERVICE_UUID);
-    } catch {
+    // Discover first matching MIDI / UART service
+    let service: any = null;
+    for (const uuid of CANDIDATE_SERVICE_UUIDS) {
+      try {
+        service = await server.getPrimaryService(uuid);
+        if (service) break;
+      } catch {
+        // Try next candidate UUID
+      }
+    }
+
+    if (!service) {
+      this.disconnect();
       throw new Error(
-        `"${device.name}" não expõe o serviço BLE MIDI padrão. ` +
-        'Certifique-se de que é um adaptador BLE MIDI compatível (WIDI Master, CME U2MIDI, iRIG MIDI BT, etc.).'
+        `"${device.name || 'Dispositivo'}" não expõe um serviço BLE MIDI compatível. ` +
+        'No Android, verifique se a Localização (GPS) está ligada e se a pedaleira não está pareada apenas como áudio.'
       );
     }
 
-    // Get characteristic
-    let char: any;
+    // Discover write & notify characteristics
+    let writeChar: any = null;
+    let notifyChar: any = null;
+
     try {
-      char = await service.getCharacteristic(BLE_MIDI_CHAR_UUID);
+      const stdChar = await service.getCharacteristic(BLE_MIDI_CHAR_UUID);
+      writeChar = stdChar;
+      notifyChar = stdChar;
     } catch {
-      throw new Error('Característica BLE MIDI não encontrada no serviço.');
+      // Fallback: inspect all characteristics in this service
+      try {
+        const chars: any[] = await service.getCharacteristics();
+        for (const c of chars) {
+          const props = c.properties || {};
+          if (!writeChar && (props.writeWithoutResponse || props.write)) {
+            writeChar = c;
+          }
+          if (!notifyChar && (props.notify || props.indicate)) {
+            notifyChar = c;
+          }
+        }
+      } catch {
+        // Ignored
+      }
     }
 
-    this.characteristic = char;
+    if (!writeChar && !notifyChar) {
+      this.disconnect();
+      throw new Error('Nenhuma característica BLE MIDI de leitura/escrita encontrada no dispositivo.');
+    }
 
-    // Subscribe to incoming MIDI notifications
-    await char.startNotifications();
-    char.addEventListener('characteristicvaluechanged', this.onCharValueChanged);
+    this.characteristic = writeChar ?? notifyChar;
+    this.notifyCharacteristic = notifyChar ?? writeChar;
+
+    // Subscribe to incoming MIDI notifications (best-effort)
+    if (this.notifyCharacteristic) {
+      try {
+        await this.notifyCharacteristic.startNotifications();
+        this.notifyCharacteristic.addEventListener(
+          'characteristicvaluechanged',
+          this.onCharValueChanged
+        );
+      } catch (err) {
+        console.warn('[BLE MIDI] startNotifications aviso:', err);
+      }
+    }
 
     return device.name || 'Dispositivo BLE MIDI';
   }
 
   public disconnect(): void {
+    if (this.notifyCharacteristic) {
+      try {
+        this.notifyCharacteristic.removeEventListener(
+          'characteristicvaluechanged',
+          this.onCharValueChanged
+        );
+      } catch { /* ignore */ }
+      this.notifyCharacteristic = null;
+    }
+
     if (this.characteristic) {
       try {
         this.characteristic.removeEventListener(
