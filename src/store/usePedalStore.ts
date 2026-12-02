@@ -789,11 +789,17 @@ export const usePedalStore = create<PedalStoreState>((set, get) => ({
       },
 
       onProgramChangeReceived: (patchIndex) => {
-        const { activeDeviceId, localPatchCache } = get();
-        const cached = localPatchCache[activeDeviceId]?.[patchIndex];
+        const { activeDeviceId, localPatchCache, sysexEnabled } = get();
+        const profile = getDeviceProfile(activeDeviceId);
+        const clamped = Math.max(
+          0,
+          Math.min(profile.maxSlots - 1, Math.round(patchIndex))
+        );
+        const cached = localPatchCache[activeDeviceId]?.[clamped];
+
         if (cached) {
           set({
-            currentPatchIndex: cached.patchIndex,
+            currentPatchIndex: clamped,
             patchName: cached.patchName,
             patchVolume: cached.patchVolume,
             bpm: cached.bpm,
@@ -804,7 +810,20 @@ export const usePedalStore = create<PedalStoreState>((set, get) => ({
             isDirty: false,
           });
         } else {
-          set({ currentPatchIndex: patchIndex });
+          const slotLabel =
+            activeDeviceId === 'pocket_master'
+              ? clamped < 50
+                ? `P${String(clamped + 1).padStart(2, '0')}`
+                : `F${String(clamped - 49).padStart(2, '0')}`
+              : `Slot ${String(clamped).padStart(2, '0')}`;
+          set({
+            currentPatchIndex: clamped,
+            patchName: slotLabel,
+            isDirty: false,
+          });
+        }
+
+        if (sysexEnabled) {
           void get().refreshCurrentPatch();
         }
       },

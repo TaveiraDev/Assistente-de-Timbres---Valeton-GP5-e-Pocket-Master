@@ -1010,13 +1010,15 @@ export class GP5MidiService {
       const val = data[2];
       this.emitPacketLog('RX', 'CC', `CC#${cc} = ${val}`, Array.from(data));
 
-      if (cc === profile.globalCC.PATCH_SELECT) {
-        const mappedIndex =
-          this.activeDeviceId === 'pocket_master'
-            ? Math.max(0, Math.min(99, val - 1))
-            : Math.min(99, val);
-        this.events.onProgramChangeReceived?.(mappedIndex);
-        return;
+      if (cc === profile.globalCC.PATCH_SELECT || cc === 0 || cc === 1) {
+        if (cc === profile.globalCC.PATCH_SELECT) {
+          const mappedIndex =
+            this.activeDeviceId === 'pocket_master'
+              ? Math.max(0, Math.min(99, val - 1))
+              : Math.min(99, val);
+          this.events.onProgramChangeReceived?.(mappedIndex);
+          return;
+        }
       }
 
       const matchedModule = profile.modules.find((m) => m.bypassCC === cc);
