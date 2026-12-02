@@ -116,7 +116,7 @@ export interface PedalStoreState {
   initMidiListeners: () => void;
   scanPorts: () => Promise<void>;
   connectDevice: (inputId?: string, outputId?: string) => Promise<void>;
-  connectBluetooth: () => Promise<void>;
+  connectBluetooth: (showAllDevices?: boolean) => Promise<void>;
   disconnectDevice: () => void;
   identifyPedalViaMidi: () => Promise<void>;
 
@@ -194,6 +194,40 @@ function persistCachedPatches(
   } catch {
     // Ignore storage quota errors
   }
+}
+
+async function parseApiJsonResponse(
+  response: Response,
+  fallbackError: string
+): Promise<Record<string, unknown>> {
+  const raw = await response.text();
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
+  } catch {
+    parsed = null;
+  }
+
+  if (!response.ok) {
+    if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
+      throw new Error(parsed.error);
+    }
+    if (response.status === 404) {
+      throw new Error(
+        'Endpoint de IA (/api/ai) não encontrado no servidor. Verifique se as APIs serverless estão implantadas.'
+      );
+    }
+    throw new Error(
+      raw.trim().slice(0, 200) || `${fallbackError} (HTTP ${response.status}).`
+    );
+  }
+
+  if (!parsed) {
+    throw new Error(
+      'Resposta inválida do servidor de IA (não retornou JSON válido).'
+    );
+  }
+  return parsed;
 }
 
 const initialDeviceId: PedalDeviceId = 'gp5';
@@ -847,12 +881,12 @@ export const usePedalStore = create<PedalStoreState>((set, get) => ({
     }
   },
 
-  connectBluetooth: async () => {
+  connectBluetooth: async (showAllDevices = false) => {
     get().initMidiListeners();
     set({ connectionStatus: 'connecting', connectionError: null });
     try {
       const { deviceName, detectedDeviceId } =
-        await midiService.connectBluetooth();
+        await midiService.connectBluetooth(showAllDevices);
       if (detectedDeviceId !== get().activeDeviceId) {
         get().setActiveDevice(detectedDeviceId);
       }
@@ -944,6 +978,8 @@ export const usePedalStore = create<PedalStoreState>((set, get) => ({
           res.detectedDeviceId,
           get().currentPatchIndex
         );
+        const transportLabel =
+          get().transportMode === 'ble_midi' ? 'Bluetooth BLE MIDI' : 'USB MIDI';
         set({
           deviceLabel: res.deviceLabel,
           firmwareVersion: res.firmwareVersion,
@@ -953,8 +989,8 @@ export const usePedalStore = create<PedalStoreState>((set, get) => ({
           identificationSource: 'midi',
           isIdentifyingMidi: false,
           midiIdentificationNotice: res.sysexResponded
-            ? `Hardware ${profile.name} identificado via MIDI. Blocos sincronizados para controle direto.`
-            : `${profile.name} conectada via USB MIDI (sem resposta de dump SysEx). Mapa MIDI de ${profile.modules.length} módulos carregado para controle ao vivo.`,
+            ? `Hardware ${profile.name} identificado via ${transportLabel}. Blocos sincronizados para controle direto.`
+            : `${profile.name} conectada via ${transportLabel} (sem resposta de dump SysEx). Mapa MIDI de ${profile.modules.length} módulos carregado para controle ao vivo.`,
         });
       }
     } catch (err) {
@@ -1200,7 +1236,7 @@ export const usePedalStore = create<PedalStoreState>((set, get) => ({
 
     const defaults = createDefaultParamsForModel(model);
     for (const [paramId, val] of Object.entries(defaults)) {
-      midiService.sendParameterChange(moduleId, paramId, val);
+      midiService.sendParameterChange(moduleId, paramId, val, model.id);
     }
 
     set((state) => ({
@@ -1265,14 +1301,7 @@ export const usePedalStore = create<PedalStoreState>((set, get) => ({
         }),
       });
 
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(
-          typeof data?.error === 'string'
-            ? data.error
-            : `Erro ao gerar timbre (${response.status}).`
-        );
-      }
+      const data = await parseApiJsonResponse(response, 'Erro ao gerar timbre');
 
       const normalized = normalizeAiPatchResponse(
         activeDeviceId,
@@ -1364,14 +1393,7 @@ export const usePedalStore = create<PedalStoreState>((set, get) => ({
         }),
       });
 
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(
-          typeof data?.error === 'string'
-            ? data.error
-            : `Erro ao modelar timbre (${response.status}).`
-        );
-      }
+      const data = await parseApiJsonResponse(response, 'Erro ao modelar timbre');
 
       const normalized = normalizeAiPatchResponse(
         activeDeviceId,
@@ -1476,7 +1498,7 @@ export const usePedalStore = create<PedalStoreState>((set, get) => ({
     } catch {
       set({
         isSaving: false,
-        lastSaveNotice: 'Falha ao salvar — verifique a conexão USB MIDI',
+        lastSaveNotice: 'Falha ao salvar — verifique a conexão MIDI (USB ou Bluetooth)',
       });
     }
   },

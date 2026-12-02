@@ -148,7 +148,6 @@ export const RotaryKnob: React.FC<RotaryKnobProps> = ({
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
         onDoubleClick={() => !disabled && onChange(param.defaultValue)}
-        onWheel={handleWheel}
         onKeyDown={handleKeyDown}
         title={`${param.name} (Drag up/down, double-click to reset)`}
         className={`relative w-20 h-20 flex items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-orange-500 ${

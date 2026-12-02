@@ -89,6 +89,7 @@ interface PendingDebouncedWrite {
   moduleId: string;
   paramId: string;
   value: number;
+  modelId?: string;
 }
 
 export function formatBytesToHex(bytes: Uint8Array | number[]): string {
@@ -251,15 +252,34 @@ export class GP5MidiService {
     return null;
   }
 
-  public async connectBluetooth(): Promise<{
+  public async connectBluetooth(showAllDevices = false): Promise<{
     deviceName: string;
     detectedDeviceId: PedalDeviceId;
   }> {
+    this.flushPendingParameterWrites();
+    this.detachListeners();
+    if (this.activeInput) {
+      try {
+        this.activeInput.close();
+      } catch {
+        // Ignore
+      }
+      this.activeInput = null;
+    }
+    if (this.activeOutput) {
+      try {
+        this.activeOutput.close();
+      } catch {
+        // Ignore
+      }
+      this.activeOutput = null;
+    }
+
     this.setStatus('connecting');
     try {
       bleMidiTransport.setCallbacks(
         (data: Uint8Array) => {
-          this.handleIncomingMidiMessage(data);
+          this.handleMidiData(data);
         },
         () => {
           this.isBluetoothConnected = false;
@@ -268,7 +288,7 @@ export class GP5MidiService {
         }
       );
 
-      const deviceName = await bleMidiTransport.connect();
+      const deviceName = await bleMidiTransport.connect(showAllDevices);
       this.isBluetoothConnected = true;
       this.bluetoothDeviceName = deviceName;
       this.sysexGranted = true; // BLE MIDI transports raw SysEx chunks natively
@@ -442,17 +462,12 @@ export class GP5MidiService {
     protocol: MidiPacketLog['protocol'],
     label: string
   ): boolean {
-    // For SysEx packets the builder already ensures data bytes are 7-bit.
-    // We only need to keep F0/F7 and status bytes intact (0x80–0xFF for
-    // positions 0 and last), so sanitize data-only bytes in between.
     const sanitized = bytes.map((b, idx) => {
-      const isFirst = idx === 0;
-      const isLast  = idx === bytes.length - 1;
-      // SysEx delimiters and MIDI status bytes must not be masked
-      if (isFirst || isLast) return b & 0xff;
-      // For CC/PC short messages, all bytes after status are 7-bit data
-      // For SysEx, internal data bytes from buildSysExPacket are already masked
-      return b & 0xff; // keep all bits; builder already enforces 7-bit data
+      const isStatus = idx === 0;
+      const isSysExEnd =
+        protocol === 'SysEx' && idx === bytes.length - 1;
+      if (isStatus || isSysExEnd) return b & 0xff;
+      return b & 0x7f;
     });
 
     this.emitPacketLog('TX', protocol, label, sanitized);
@@ -524,6 +539,10 @@ export class GP5MidiService {
     let patch: GP5PatchState | null = null;
 
     if (this.sysexGranted && (this.activeOutput || this.isBluetoothConnected)) {
+      const idTimeout = this.isBluetoothConnected ? 1400 : 700;
+      const catTimeout = this.isBluetoothConnected ? 1500 : 800;
+      const patchTimeout = this.isBluetoothConnected ? 1800 : 1000;
+
       // 1. Universal Device Inquiry (F0 7E 7F 06 01 F7)
       const identityPromise = new Promise<{
         fw: string;
@@ -533,7 +552,7 @@ export class GP5MidiService {
         const timer = setTimeout(() => {
           this.pendingIdentityResolver = null;
           resolve(null);
-        }, 700);
+        }, idTimeout);
         this.pendingIdentityResolver = (info) => {
           clearTimeout(timer);
           this.pendingIdentityResolver = null;
@@ -564,7 +583,7 @@ export class GP5MidiService {
           const timer = setTimeout(() => {
             this.pendingCatalogResolver = null;
             resolve(null);
-          }, 800);
+          }, catTimeout);
           this.pendingCatalogResolver = (catalog) => {
             clearTimeout(timer);
             this.pendingCatalogResolver = null;
@@ -588,7 +607,7 @@ export class GP5MidiService {
 
       // 3. Query active patch buffer & parameter values (0x11)
       try {
-        patch = await this.readCurrentPatch(undefined, 1000);
+        patch = await this.readCurrentPatch(undefined, patchTimeout);
         sysexResponded = true;
       } catch {
         patch = null;
@@ -660,7 +679,7 @@ export class GP5MidiService {
         clearTimeout(timer);
         this.pendingPatchReadResolver = null;
         this.pendingPatchReadRejecter = null;
-        reject(new Error('Pedaleira não conectada via USB MIDI.'));
+        reject(new Error('Pedaleira não conectada via MIDI.'));
       }
     });
   }
@@ -691,6 +710,7 @@ export class GP5MidiService {
       moduleId,
       paramId,
       value,
+      modelId,
     });
   }
 
@@ -698,7 +718,12 @@ export class GP5MidiService {
     for (const [key, entry] of this.pendingParamWrites.entries()) {
       clearTimeout(entry.timer);
       this.pendingParamWrites.delete(key);
-      this.transmitParameterPacket(entry.moduleId, entry.paramId, entry.value);
+      this.transmitParameterPacket(
+        entry.moduleId,
+        entry.paramId,
+        entry.value,
+        entry.modelId
+      );
     }
   }
 
@@ -963,6 +988,11 @@ export class GP5MidiService {
 
   private handleMidiMessage = (event: MIDIMessageEvent): void => {
     const data = event.data;
+    if (!data || data.length === 0) return;
+    this.handleMidiData(data);
+  };
+
+  private handleMidiData = (data: Uint8Array): void => {
     if (!data || data.length === 0) return;
 
     const status = data[0];

@@ -94,7 +94,15 @@ export const PEDAL_PROFILES: Record<PedalDeviceId, PedalDeviceProfile> = {
       MASTER_VOLUME: POCKET_MASTER_GLOBAL_CC.MASTER_VOLUME,
     },
     maxSlots: 100,
-    portKeywords: ['pocket master', 'pocketmaster', 'sonicake', 'qme-10', 'qme10'],
+    portKeywords: [
+      'pocket master',
+      'pocketmaster',
+      'sonic master',
+      'sonicmaster',
+      'sonicake',
+      'qme-10',
+      'qme10',
+    ],
   },
 };
 

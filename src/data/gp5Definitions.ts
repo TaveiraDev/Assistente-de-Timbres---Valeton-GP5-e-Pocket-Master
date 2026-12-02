@@ -68,6 +68,7 @@ export interface GP5ModuleDefinition {
   shortName: string;
   description: string;
   colorHex: string;
+  movable?: boolean;
   /** Standard USB-MIDI Control Change number for module bypass (CC#48 - CC#57) */
   bypassCC: number;
   sysexAddress: GP5ModuleSysExAddress;

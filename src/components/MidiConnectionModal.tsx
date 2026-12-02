@@ -29,6 +29,7 @@ export const MidiConnectionModal: React.FC<MidiConnectionModalProps> = ({
   const disconnectDevice = usePedalStore((s) => s.disconnectDevice);
 
   const [activeTab, setActiveTab] = useState<'usb' | 'ble'>('usb');
+  const [showAllBleDevices, setShowAllBleDevices] = useState(false);
   const [chosenInput, setChosenInput] = useState<string>(selectedInputId ?? '');
   const [chosenOutput, setChosenOutput] = useState<string>(
     selectedOutputId ?? ''
@@ -125,10 +126,24 @@ export const MidiConnectionModal: React.FC<MidiConnectionModalProps> = ({
                 <p className="leading-relaxed">
                   Conecte seu celular diretamente à <strong>Valeton GP-5</strong> ou <strong>Sonicake Pocket Master</strong> pelo Bluetooth embutido da pedaleira.
                 </p>
-                <p className="text-[11px] text-blue-300">
-                  <strong>Android (Chrome):</strong> Ligue o Bluetooth e a <strong>Localização (GPS)</strong> do celular. Não pareie nas configurações do Android antes — clique direto em <em>Emparelhar Bluetooth</em> abaixo e escolha sua pedaleira (ex: GP-5 ou Sonic Master BLE).
+                <p className="text-[11px] text-blue-300 leading-relaxed">
+                  <strong>Valeton GP-5:</strong> Segure o knob <strong>PARA</strong> até o ícone Bluetooth piscar.
+                  <br />
+                  <strong>Pocket Master:</strong> Ative o Bluetooth no menu global (aparece como <em>Sonic Master BLE</em>).
+                  <br />
+                  <strong>Android (Chrome):</strong> Ligue Bluetooth e <strong>Localização (GPS)</strong>. Não pareie nas configurações do sistema antes — clique direto em <em>Emparelhar Bluetooth</em>.
                 </p>
               </div>
+
+              <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={showAllBleDevices}
+                  onChange={(e) => setShowAllBleDevices(e.target.checked)}
+                  className="accent-blue-500 rounded"
+                />
+                <span>Não encontrou? Mostrar todos os dispositivos Bluetooth próximos</span>
+              </label>
 
               {!bluetoothSupported && (
                 <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200">
@@ -253,12 +268,10 @@ export const MidiConnectionModal: React.FC<MidiConnectionModalProps> = ({
               disabled={connectionStatus === 'connecting'}
               onClick={async () => {
                 try {
-                  await connectBluetooth();
-                  // Only close the modal when connection actually succeeded
+                  await connectBluetooth(showAllBleDevices);
                   onClose();
                 } catch {
-                  // Error is already stored in connectionError — stay open so
-                  // the user can read it and try again.
+                  // Stay open to display connectionError
                 }
               }}
               className="flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-slate-950 bg-blue-500 rounded-lg hover:bg-blue-400 disabled:opacity-40 transition-colors"
@@ -279,7 +292,9 @@ export const MidiConnectionModal: React.FC<MidiConnectionModalProps> = ({
                   chosenInput || undefined,
                   chosenOutput || undefined
                 );
-                onClose();
+                if (usePedalStore.getState().connectionStatus === 'connected') {
+                  onClose();
+                }
               }}
               className="px-4 py-2 text-xs font-semibold text-slate-950 bg-orange-500 rounded-lg hover:bg-orange-400 disabled:opacity-40 transition-colors"
             >
